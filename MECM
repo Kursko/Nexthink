@@ -1,0 +1,73 @@
+A abordagem tem três camadas: NQL para ter já hoje uma primeira estimativa sem tocar nas máquinas, uma remote action de diagnóstico que dá o estado real do cliente, e uma remote action de reparação que só corre nas máquinas marcadas como avariadas. O ponto forte do Nexthink aqui é ser um canal independente do MECM: chega às máquinas exatamente quando o cliente CCM já não responde.
+
+1. Estimativa imediata via NQL (sem remote action)
+
+Máquinas Windows ativas sem atividade do ccmexec.exe. O serviço corre sempre, por isso uma máquina vista nos últimos 7 dias sem eventos deste processo é suspeita:
+
+devices during past 7d
+| where operating_system.platform == windows
+| include execution.events during past 7d
+| where binary.name == "ccmexec.exe"
+| compute ccmexec_activity = count()
+| where ccmexec_activity == 0
+| list name, last_seen, operating_system.name
+
+Cliente nem sequer instalado:
+
+devices during past 7d
+| where operating_system.platform == windows
+| include package.installed_packages
+| where package.name == "Configuration Manager Client"
+| compute has_client = count()
+| where has_client == 0
+| list name, last_seen
+
+Crashes dos componentes do cliente:
+
+execution.crashes during past 30d
+| where binary.name in ["ccmexec.exe", "ccmsetup.exe", "ccmeval.exe"]
+| summarize crashes = number_of_crashes.sum(), devices = device.count() by binary.name
+
+Estas queries só apanham o caso “morto”. Um cliente que corre mas não recebe políticas nem envia inventário só é visível com a remote action.
+
+2. Remote action de diagnóstico: Get-MECMClientHealth.ps1
+
+Não altera nada na máquina. Classifica cada uma como Healthy / Degraded / Broken / Installing / NotInstalled:
+
+Broken: serviço parado ou desativado, namespace WMI root\ccm inacessível, sem site atribuído, provisioning mode ativo, ou ccmsetup bloqueado há mais de 24 h.
+Degraded: inventário de hardware ou pedido de política desatualizados, checks do CcmEval em falha, MP inalcançável, certificados SMS em falta, ou disco com pouco espaço.
+
+Na configuração da RA tens de declarar os 14 outputs listados no cabeçalho do script. Os parâmetros (limiares em dias, portas do MP) têm valores por defeito.
+
+Depois, o estado da frota vê-se assim:
+
+remote_action.executions during past 1d
+| where remote_action.name == "MECM - Get client health"
+| where status == success
+| summarize devices = device.count() by outputs.ClientStatus
+
+Para a lista das máquinas avariadas, troca o summarize por | where outputs.ClientStatus in ["Broken", "NotInstalled"] | list device.name, time, outputs.Issues, outputs.ClientVersion. A sintaxe exata de outputs.<nome> deve ser confirmada no autocomplete do editor NQL. Varia ligeiramente consoante o ID NQL que deres à RA.
+
+3. Remote action de reparação: Repair-MECMClient.ps1
+
+Atua por níveis, do menos para o mais intrusivo:
+
+Desliga o provisioning mode.
+Põe o serviço em arranque automático e inicia-o.
+Faz salvage do repositório WMI, só se o WMI base estiver partido. Nunca faz reset.
+Corre o CcmEval e dispara os ciclos de política e de inventário.
+Reinstala com ccmsetup /forceinstall.
+
+O passo 5 só corre com AllowReinstall=true e com SiteCode e ManagementPoint preenchidos. O ccmsetup.exe é obtido por esta ordem: CcmSetupSource (UNC ou HTTP), depois a cache local C:\Windows\ccmsetup, depois o MP. A reinstalação é lançada em background, porque demora mais do que o timeout de uma RA.
+
+O script nunca interfere se já houver um ccmsetup a correr. Deixa um log local em C:\Windows\Temp\Nexthink_MECMClientRepair.log. Configura o timeout da RA para pelo menos 10 minutos.
+
+4. Procedimento periódico
+Diagnóstico diário. RA agendada sobre todos os Windows. É leve: alguns segundos e só consultas.
+Reparação diária. Corre só nas máquinas cujo último diagnóstico deu Broken, em modo Auto. Se tiveres licença de Workflows, encadeia tudo num só fluxo: diagnóstico → se Broken, reparação → esperar 2 h → novo diagnóstico → se continuar Broken, abrir ticket ou notificar. Sem Workflows, consegues o mesmo com duas RAs agendadas, em que a segunda é alvejada pela query dos Broken.
+Degraded não entra na reparação automática. Vai para análise, porque muitas vezes é uma máquina fora da rede (MP inalcançável) ou com disco cheio.
+Live dashboard com a distribuição por ClientStatus e a tendência semanal. Dá bem um KPI para a reunião mensal: % de clientes MECM saudáveis.
+Rollout sugerido
+Semanas 1–2: só o diagnóstico, para dimensionar o problema.
+Depois: reparação em modo Light num piloto de cerca de 50 máquinas Broken.
+Por fim: Auto com AllowReinstall=true, primeiro manualmente e só depois agendado.
