@@ -1,0 +1,385 @@
+<#
+.SYNOPSIS
+    Nexthink Remote Action - Check and (optionally) repair the ConfigMgr (CCM) client.
+
+.DESCRIPTION
+    1. Verifies WMI health (repository consistency + functional query). WMI is NEVER repaired,
+       only reported.
+    2. Evaluates CCM client health with several layered checks:
+         - CCM installed / ccmsetup currently running
+         - CcmExec service present, running, automatic start
+         - root\ccm namespace reachable (SMS_Client)
+         - Client identity (ClientId / SMS GUID) and assigned site
+         - Machine policy present and last Machine Policy Retrieval age
+         - Last hardware inventory cycle age
+         - Built-in ConfigMgr health evaluation (CcmEvalReport.xml) result and age
+    3. In 'Repair' mode, applies an escalation ladder:
+         a. Service stopped/disabled      -> set Automatic + start + trigger policy
+         b. Degraded (stale policy, etc.) -> trigger policy retrieval/evaluation + run CcmEval
+         c. Broken                        -> ccmrepair.exe (uses local ccmsetup cache)
+         d. Not installed / no cache      -> ccmsetup.exe /forceinstall (only if AllowReinstall = true)
+       No CCM repair is attempted when WMI is not healthy.
+
+    Designed to run as LocalSystem from Nexthink. Repair commands are started asynchronously
+    (fire and forget) so the remote action does not hit its timeout.
+
+.PARAMETER Mode
+    'Detect' (report only) or 'Repair'.
+
+.PARAMETER SiteCode
+    Site code used only for a full reinstall (e.g. 'P01'). Empty = SMSSITECODE=AUTO.
+
+.PARAMETER ManagementPoint
+    MP FQDN used only for a full reinstall (e.g. 'sccm-mp01.domain.local').
+
+.PARAMETER AllowReinstall
+    'true' to allow ccmsetup.exe /forceinstall as the last resort. Default 'false'.
+
+.PARAMETER PolicyMaxAgeDays
+    Machine policy retrieval older than this is flagged. Default 7.
+
+.PARAMETER InventoryMaxAgeDays
+    Hardware inventory older than this is flagged. Default 14.
+
+.NOTES
+    Nexthink outputs to declare in the remote action (name : type):
+        WmiStatus             : String  (OK | Inconsistent | QueryFailed)
+        CcmStatus             : String  (Healthy | Degraded | Broken | NotInstalled | SetupInProgress)
+        CcmIssues             : String  (semicolon-separated list)
+        CcmVersion            : String
+        CcmSiteCode           : String
+        CcmLastPolicyRequest  : String  (ISO 8601, empty if unknown)
+        CcmPolicyAgeDays      : UInt32  (9999 = unknown)
+        CcmHwInvAgeDays       : UInt32  (9999 = unknown)
+        CcmEvalResult         : String  (Passed | Failed | ... | Missing)
+        RepairAction          : String
+#>
+
+param(
+    [Parameter(Mandatory = $true)][string]$Mode,
+    [string]$SiteCode = '',
+    [string]$ManagementPoint = '',
+    [string]$AllowReinstall = 'false',
+    [string]$PolicyMaxAgeDays = '7',
+    [string]$InventoryMaxAgeDays = '14'
+)
+
+# ---------------------------------------------------------------------------
+# Environment / Nexthink library
+# ---------------------------------------------------------------------------
+$env:Path = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\Wbem;$env:SystemRoot\System32\WindowsPowerShell\v1.0\"
+$ErrorActionPreference = 'Stop'
+
+$script:NxtLoaded = $false
+try {
+    Add-Type -Path "$env:NEXTHINK\RemoteActions\nxtremoteactions.dll"
+    $script:NxtLoaded = $true
+} catch {
+    # Library not available: local test run, outputs go to the console instead.
+}
+
+# The Nexthink DLL can be loaded on any device with the collector installed, but the output
+# pipe only exists when the script is launched by Nexthink. On a manual run the first write
+# fails ("pipe is broken"): from then on, outputs fall back to the console.
+function Write-NxtString([string]$Name, [string]$Value) {
+    if ($null -eq $Value) { $Value = '' }
+    if ($script:NxtLoaded) {
+        try { [Nxt]::WriteOutputString($Name, $Value); return } catch { $script:NxtLoaded = $false }
+    }
+    Write-Output "$Name = $Value"
+}
+
+function Write-NxtUInt32([string]$Name, [uint32]$Value) {
+    if ($script:NxtLoaded) {
+        try { [Nxt]::WriteOutputUInt32($Name, $Value); return } catch { $script:NxtLoaded = $false }
+    }
+    Write-Output "$Name = $Value"
+}
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+$CcmPath          = Join-Path $env:SystemRoot 'CCM'
+$CcmSetupPath     = Join-Path $env:SystemRoot 'ccmsetup'
+$SchedMachPolicy  = '{00000000-0000-0000-0000-000000000021}'  # Machine Policy Retrieval & Evaluation Cycle
+$SchedMachEval    = '{00000000-0000-0000-0000-000000000022}'  # Machine Policy Evaluation Cycle
+$InvActionHwInv   = '{00000000-0000-0000-0000-000000000001}'  # Hardware Inventory
+$UnknownAge       = [uint32]9999
+$CcmEvalMaxAge    = 3                                          # CcmEval runs daily via scheduled task
+
+$isRepair       = ($Mode -eq 'Repair')
+$allowReinstall = ($AllowReinstall -match '^(true|1|yes)$')
+$policyMaxAge   = [int]$PolicyMaxAgeDays
+$invMaxAge      = [int]$InventoryMaxAgeDays
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+function Get-CimSafe {
+    param([string]$Namespace, [string]$ClassName, [string]$Filter)
+    try {
+        $p = @{ Namespace = $Namespace; ClassName = $ClassName; ErrorAction = 'Stop'; OperationTimeoutSec = 60 }
+        if ($Filter) { $p.Filter = $Filter }
+        return ,@(Get-CimInstance @p)
+    } catch {
+        return $null
+    }
+}
+
+function Get-AgeDays([object]$Date) {
+    if ($null -eq $Date) { return $UnknownAge }
+    try {
+        $d = [datetime]$Date
+        if ($d.Year -lt 2000) { return $UnknownAge }
+        $age = [math]::Floor(((Get-Date) - $d).TotalDays)
+        if ($age -lt 0) { $age = 0 }
+        return [uint32]$age
+    } catch { return $UnknownAge }
+}
+
+function Test-WmiHealth {
+    # Report only - never repairs.
+    $result = 'OK'
+
+    # 1. Repository consistency (exit code 0 = consistent; output text is localized, so not parsed)
+    try {
+        $null = & winmgmt.exe /verifyrepository 2>&1
+        if ($LASTEXITCODE -ne 0) { $result = 'Inconsistent' }
+    } catch {
+        $result = 'Inconsistent'
+    }
+
+    # 2. Functional query on root\cimv2
+    $os = Get-CimSafe -Namespace 'root\cimv2' -ClassName 'Win32_OperatingSystem'
+    if ($null -eq $os -or $os.Count -eq 0) { $result = 'QueryFailed' }
+
+    return $result
+}
+
+function Get-CcmHealth {
+    $h = [ordered]@{
+        Status           = 'Healthy'
+        Issues           = New-Object System.Collections.Generic.List[string]
+        Version          = ''
+        SiteCode         = ''
+        LastPolicy       = $null
+        PolicyAgeDays    = $UnknownAge
+        HwInvAgeDays     = $UnknownAge
+        EvalResult       = 'Missing'
+        ServiceExists    = $false
+        ServiceRunning   = $false
+        NamespaceOk      = $false
+        Severity         = 0   # 0 = healthy, 1 = degraded, 2 = broken
+    }
+
+    function Add-Issue([string]$Text, [int]$Sev) {
+        $h.Issues.Add($Text)
+        if ($Sev -gt $h.Severity) { $h.Severity = $Sev }
+    }
+
+    # Setup in progress: never interfere
+    if (Get-Process -Name 'ccmsetup' -ErrorAction SilentlyContinue) {
+        $h.Status = 'SetupInProgress'
+        return $h
+    }
+
+    # Installed?
+    $svc = Get-Service -Name 'CcmExec' -ErrorAction SilentlyContinue
+    if (-not (Test-Path (Join-Path $CcmPath 'CcmExec.exe')) -and $null -eq $svc) {
+        $h.Status = 'NotInstalled'
+        $h.Issues.Add('CcmNotInstalled')
+        return $h
+    }
+
+    # Service
+    if ($null -eq $svc) {
+        Add-Issue 'ServiceMissing' 2
+    } else {
+        $h.ServiceExists = $true
+        if ($svc.Status -ne 'Running') { Add-Issue "ServiceNotRunning($($svc.Status))" 2 } else { $h.ServiceRunning = $true }
+        $startMode = (Get-CimSafe -Namespace 'root\cimv2' -ClassName 'Win32_Service' -Filter "Name='CcmExec'")
+        if ($startMode -and $startMode[0].StartMode -ne 'Auto') { Add-Issue "ServiceStartMode($($startMode[0].StartMode))" 1 }
+    }
+
+    # root\ccm namespace + version
+    $smsClient = Get-CimSafe -Namespace 'root\ccm' -ClassName 'SMS_Client'
+    if ($null -eq $smsClient -or $smsClient.Count -eq 0) {
+        Add-Issue 'CcmNamespaceKO' 2
+    } else {
+        $h.NamespaceOk = $true
+        $h.Version = [string]$smsClient[0].ClientVersion
+        if (-not $h.Version) { Add-Issue 'NoClientVersion' 1 }
+    }
+
+    if ($h.NamespaceOk) {
+        # Identity
+        $ccmClient = Get-CimSafe -Namespace 'root\ccm' -ClassName 'CCM_Client'
+        if (-not $ccmClient -or -not $ccmClient[0].ClientId) { Add-Issue 'NoClientId' 2 }
+
+        # Site assignment
+        $auth = Get-CimSafe -Namespace 'root\ccm' -ClassName 'SMS_Authority'
+        if ($auth -and $auth[0].Name) {
+            $h.SiteCode = ([string]$auth[0].Name) -replace '^SMS:', ''
+        } else {
+            Add-Issue 'NoSiteAssigned' 2
+        }
+
+        # Machine policy present
+        $agentCfg = Get-CimSafe -Namespace 'root\ccm\Policy\Machine\ActualConfig' -ClassName 'CCM_ClientAgentConfig'
+        if ($null -eq $agentCfg -or $agentCfg.Count -eq 0) { Add-Issue 'NoMachinePolicy' 2 }
+
+        # Last machine policy retrieval
+        $sched = Get-CimSafe -Namespace 'root\ccm\scheduler' -ClassName 'CCM_Scheduler_History' `
+                             -Filter "ScheduleID='$SchedMachPolicy' AND UserSID='Machine'"
+        if ($sched -and $sched.Count -gt 0) {
+            $h.LastPolicy    = $sched[0].LastTriggerTime
+            $h.PolicyAgeDays = Get-AgeDays $h.LastPolicy
+        }
+        if ($h.PolicyAgeDays -eq $UnknownAge) { Add-Issue 'PolicyRequestUnknown' 1 }
+        elseif ($h.PolicyAgeDays -gt $policyMaxAge) { Add-Issue "PolicyStale($($h.PolicyAgeDays)d)" 1 }
+
+        # Last hardware inventory
+        $inv = Get-CimSafe -Namespace 'root\ccm\invagt' -ClassName 'InventoryActionStatus' `
+                           -Filter "InventoryActionID='$InvActionHwInv'"
+        if ($inv -and $inv.Count -gt 0) { $h.HwInvAgeDays = Get-AgeDays $inv[0].LastCycleStartedDate }
+        if ($h.HwInvAgeDays -eq $UnknownAge) { Add-Issue 'HwInvUnknown' 1 }
+        elseif ($h.HwInvAgeDays -gt $invMaxAge) { Add-Issue "HwInvStale($($h.HwInvAgeDays)d)" 1 }
+    }
+
+    # Built-in health evaluation (CcmEval)
+    $evalXml = Join-Path $CcmPath 'CcmEvalReport.xml'
+    if (Test-Path $evalXml) {
+        try {
+            [xml]$x = Get-Content -Path $evalXml -Raw
+            $summary = $x.SelectSingleNode('//Summary')
+            if ($summary) { $h.EvalResult = $summary.InnerText.Trim() } else { $h.EvalResult = 'Unknown' }
+
+            $failed = @($x.SelectNodes('//HealthCheck') | Where-Object { $_.InnerText -eq 'Failed' })
+            if ($failed.Count -gt 0) {
+                $names = ($failed | ForEach-Object { $_.Description } | Select-Object -First 3) -join ','
+                Add-Issue "CcmEvalFailed($names)" 1
+            }
+
+            $evalAge = Get-AgeDays (Get-Item $evalXml).LastWriteTime
+            if ($evalAge -gt $CcmEvalMaxAge) { Add-Issue "CcmEvalStale($($evalAge)d)" 1 }
+        } catch {
+            $h.EvalResult = 'Unreadable'
+            Add-Issue 'CcmEvalUnreadable' 1
+        }
+    } else {
+        Add-Issue 'CcmEvalReportMissing' 1
+    }
+
+    switch ($h.Severity) {
+        2       { $h.Status = 'Broken' }
+        1       { $h.Status = 'Degraded' }
+        default { $h.Status = 'Healthy' }
+    }
+    return $h
+}
+
+function Invoke-CcmSchedule([string]$ScheduleId) {
+    try {
+        Invoke-CimMethod -Namespace 'root\ccm' -ClassName 'SMS_Client' -MethodName 'TriggerSchedule' `
+                         -Arguments @{ sScheduleID = $ScheduleId } -ErrorAction Stop | Out-Null
+        return $true
+    } catch { return $false }
+}
+
+function Start-CcmReinstall {
+    $setupExe = Join-Path $CcmSetupPath 'ccmsetup.exe'
+    if (-not (Test-Path $setupExe)) { return 'NoRepairMethod(ccmsetup.exe missing)' }
+
+    $args = @('/forceinstall')
+    if ($ManagementPoint) { $args += "/mp:$ManagementPoint" }
+    if ($SiteCode) { $args += "SMSSITECODE=$SiteCode" } else { $args += 'SMSSITECODE=AUTO' }
+
+    Start-Process -FilePath $setupExe -ArgumentList $args -WindowStyle Hidden
+    return 'CcmSetupForceInstall'
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+try {
+    $wmiStatus = Test-WmiHealth
+    $health    = Get-CcmHealth
+    $action    = 'None'
+
+    if ($isRepair) {
+        if ($wmiStatus -ne 'OK') {
+            # WMI is out of scope: report and stop, a CCM repair on top of broken WMI usually fails.
+            $action = 'SkippedWmiKO'
+        }
+        elseif ($health.Status -eq 'SetupInProgress') {
+            $action = 'SkippedSetupInProgress'
+        }
+        elseif ($health.Status -eq 'Healthy') {
+            $action = 'NoneNeeded'
+        }
+        elseif ($health.Status -eq 'NotInstalled') {
+            if ($allowReinstall) { $action = Start-CcmReinstall } else { $action = 'NotInstalled(ReinstallNotAllowed)' }
+        }
+        else {
+            # Step a: service exists but not running -> try a simple restart first
+            if ($health.ServiceExists -and -not $health.ServiceRunning) {
+                try {
+                    Set-Service -Name 'CcmExec' -StartupType Automatic
+                    Start-Service -Name 'CcmExec'
+                    Start-Sleep -Seconds 45
+                    $health = Get-CcmHealth
+                    $action = 'ServiceRestarted'
+                } catch {
+                    $action = 'ServiceStartFailed'
+                }
+            }
+
+            if ($health.Status -eq 'Degraded') {
+                # Step b: client functional but stale -> force policy + run built-in health evaluation
+                $p1 = Invoke-CcmSchedule $SchedMachPolicy
+                $p2 = Invoke-CcmSchedule $SchedMachEval
+                $evalExe = Join-Path $CcmPath 'CcmEval.exe'
+                if (Test-Path $evalExe) { Start-Process -FilePath $evalExe -WindowStyle Hidden }
+                $action = (@($action, "PolicyTriggered($p1/$p2)+CcmEval") | Where-Object { $_ -ne 'None' }) -join '+'
+            }
+            elseif ($health.Status -eq 'Broken') {
+                # Step c: ccmrepair (needs the local ccmsetup cache), step d: full reinstall
+                $repairExe = Join-Path $CcmPath 'ccmrepair.exe'
+                $cacheMsi  = Join-Path $CcmSetupPath 'client.msi'
+                if ((Test-Path $repairExe) -and (Test-Path $cacheMsi)) {
+                    Start-Process -FilePath $repairExe -WindowStyle Hidden
+                    $step = 'CcmRepairStarted'
+                } elseif ($allowReinstall) {
+                    $step = Start-CcmReinstall
+                } else {
+                    $step = 'NoRepairMethod(ReinstallNotAllowed)'
+                }
+                $action = (@($action, $step) | Where-Object { $_ -ne 'None' }) -join '+'
+            }
+            elseif ($health.Status -eq 'Healthy' -and $action -eq 'None') {
+                $action = 'NoneNeeded'
+            }
+        }
+    }
+
+    # Outputs
+    $lastPolicyIso = ''
+    if ($health.LastPolicy) { try { $lastPolicyIso = ([datetime]$health.LastPolicy).ToString('s') } catch {} }
+
+    Write-NxtString 'WmiStatus'            $wmiStatus
+    Write-NxtString 'CcmStatus'            $health.Status
+    Write-NxtString 'CcmIssues'            ($health.Issues -join ';')
+    Write-NxtString 'CcmVersion'           $health.Version
+    Write-NxtString 'CcmSiteCode'          $health.SiteCode
+    Write-NxtString 'CcmLastPolicyRequest' $lastPolicyIso
+    Write-NxtUInt32 'CcmPolicyAgeDays'     $health.PolicyAgeDays
+    Write-NxtUInt32 'CcmHwInvAgeDays'      $health.HwInvAgeDays
+    Write-NxtString 'CcmEvalResult'        $health.EvalResult
+    Write-NxtString 'RepairAction'         $action
+
+    exit 0
+}
+catch {
+    $host.UI.WriteErrorLine("Remote action failed: $($_.Exception.Message)")
+    exit 1
+}
