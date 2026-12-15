@@ -6,3 +6,9 @@ remote_action.executions during past 7d
        outputs.CcmAppErrorCount, outputs.CcmAppErrors, outputs.CcmCacheConfiguredMB, outputs.CcmCacheUsedMB,
        outputs.ScanSourceStatus, outputs.ScanSourceDetail, outputs.RepairAction
 | sort request_time desc
+
+
+$key = Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+"Path type : " + $key.GetValueKind('Path')
+"Path      : " + $key.GetValue('Path', $null, 'DoNotExpandEnvironmentNames')
+"PATHEXT   : " + $key.GetValue('PATHEXT')
