@@ -1,0 +1,148 @@
+<#
+.SYNOPSIS
+    Identify which process writes the Windows Update scan source policy values
+    (UseUpdateClassPolicySource / SetPolicyDrivenUpdateSourceFor*).
+
+.DESCRIPTION
+    -Action Check   : quick triage of the likely sources (GPO, MDM/CSP, ConfigMgr) - no change.
+    -Action Enable  : enables registry auditing (success) and puts an audit rule (SACL) on
+                      HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate (and subkeys).
+    -Action Report  : lists Security events 4657 (registry value modified) for these values,
+                      with the process that made the change.
+    -Action Disable : removes the audit rule and restores the previous audit policy setting.
+
+    Run as administrator. Language-independent (uses SID / GUID, not localized names).
+
+.EXAMPLE
+    .\Find-ScanSourceWriter.ps1 -Action Check
+    .\Find-ScanSourceWriter.ps1 -Action Enable
+    (delete the value, then trigger gpupdate / ConfigMgr scan / MDM sync)
+    .\Find-ScanSourceWriter.ps1 -Action Report
+    .\Find-ScanSourceWriter.ps1 -Action Disable
+#>
+
+param(
+    [Parameter(Mandatory = $true)]
+    [ValidateSet('Check', 'Enable', 'Report', 'Disable')]
+    [string]$Action
+)
+
+$ErrorActionPreference = 'Stop'
+
+$WuPolicyPath   = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
+$WuAuPolicyPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+$MdmUpdatePath  = 'HKLM:\SOFTWARE\Microsoft\PolicyManager\current\device\Update'
+$CcmSuPath      = 'HKLM:\SOFTWARE\Microsoft\CCM\SoftwareUpdates'
+$RegistryAuditSubcategory = '{0CCE921E-69AE-11D9-BED3-505054503030}'   # "Registry" (Object Access)
+$ValueNames     = @(
+    'UseUpdateClassPolicySource',
+    'SetPolicyDrivenUpdateSourceForFeatureUpdates',
+    'SetPolicyDrivenUpdateSourceForQualityUpdates',
+    'SetPolicyDrivenUpdateSourceForDriverUpdates',
+    'SetPolicyDrivenUpdateSourceForOtherUpdates'
+)
+
+function Get-RegValues([string]$Path, [string[]]$Names) {
+    $result = [ordered]@{}
+    $item = Get-ItemProperty -Path $Path -ErrorAction SilentlyContinue
+    foreach ($n in $Names) {
+        if ($item -and ($item.PSObject.Properties.Name -contains $n)) { $result[$n] = $item.$n } else { $result[$n] = '<absent>' }
+    }
+    return $result
+}
+
+switch ($Action) {
+
+    'Check' {
+        Write-Output '=== Policy values (WindowsUpdate) ==='
+        (Get-RegValues $WuPolicyPath $ValueNames).GetEnumerator() | ForEach-Object { '{0,-48} {1}' -f $_.Key, $_.Value }
+
+        Write-Output ''
+        Write-Output '=== Policy values (WindowsUpdate\AU) ==='
+        (Get-RegValues $WuAuPolicyPath $ValueNames).GetEnumerator() | ForEach-Object { '{0,-48} {1}' -f $_.Key, $_.Value }
+
+        Write-Output ''
+        Write-Output '=== MDM / CSP (PolicyManager) - set by an MDM such as Intune or Workspace ONE ==='
+        if (Test-Path $MdmUpdatePath) {
+            $mdm = Get-ItemProperty -Path $MdmUpdatePath
+            $hits = $mdm.PSObject.Properties | Where-Object { $_.Name -match 'PolicyDrivenUpdateSource|UpdateClassPolicySource' }
+            if ($hits) { $hits | ForEach-Object { '{0,-48} {1}' -f $_.Name, $_.Value } } else { 'No scan source setting found in PolicyManager.' }
+        } else { 'PolicyManager Update key not present.' }
+
+        Write-Output ''
+        Write-Output '=== ConfigMgr client markers ==='
+        $ccm = Get-RegValues $CcmSuPath @('IsScanSourcePolicyRemoved', 'IsScanSourcePolicyRemoved2')
+        $ccm.GetEnumerator() | ForEach-Object { '{0,-48} {1}' -f $_.Key, $_.Value }
+        try {
+            $client = Get-CimInstance -Namespace root\ccm -ClassName SMS_Client
+            "ConfigMgr client version                         $($client.ClientVersion)"
+        } catch { 'ConfigMgr client not reachable.' }
+        try {
+            $comgmt = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\CCM' -Name 'CoManagementFlags' -ErrorAction Stop
+            "CoManagementFlags (0/absent = not co-managed)    $($comgmt.CoManagementFlags)"
+        } catch { 'CoManagementFlags                                <absent> (not co-managed)' }
+
+        Write-Output ''
+        Write-Output '=== GPO: run "gpresult /h C:\Temp\gpresult.html" and search for'
+        Write-Output '    "Specify source service for specific classes of Windows Updates" ==='
+    }
+
+    'Enable' {
+        & auditpol.exe /set /subcategory:$RegistryAuditSubcategory /success:enable | Out-Null
+
+        # Audit rule for Everyone (S-1-1-0): value set, subkey creation, delete - on the key and all subkeys
+        if (-not (Test-Path $WuPolicyPath)) { New-Item -Path $WuPolicyPath -Force | Out-Null }
+        $everyone = New-Object System.Security.Principal.SecurityIdentifier('S-1-1-0')
+        $rights   = [System.Security.AccessControl.RegistryRights]'SetValue, CreateSubKey, Delete'
+        $rule     = New-Object System.Security.AccessControl.RegistryAuditRule(
+                        $everyone, $rights, 'ContainerInherit', 'None', 'Success')
+        $acl = Get-Acl -Path $WuPolicyPath -Audit
+        $acl.AddAuditRule($rule)
+        Set-Acl -Path $WuPolicyPath -AclObject $acl
+
+        Write-Output 'Registry auditing enabled on the WindowsUpdate policy key.'
+        Write-Output 'Next: delete the value, trigger the candidate sources, then run -Action Report.'
+    }
+
+    'Report' {
+        $pattern = ($ValueNames -join '|')
+        $events = Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4657 } -ErrorAction SilentlyContinue |
+                  Where-Object { $_.Message -match $pattern }
+
+        if (-not $events) { Write-Output 'No matching event 4657 found yet.'; break }
+
+        $events | ForEach-Object {
+            $xml  = [xml]$_.ToXml()
+            $data = @{}
+            foreach ($d in $xml.Event.EventData.Data) { $data[$d.Name] = $d.'#text' }
+            [pscustomobject]@{
+                Time        = $_.TimeCreated
+                Process     = $data['ProcessName']
+                ProcessId   = $data['ProcessId']
+                Key         = $data['ObjectName']
+                Value       = $data['ObjectValueName']
+                OldValue    = $data['OldValue']
+                NewValue    = $data['NewValue']
+                Operation   = $data['OperationType']
+            }
+        } | Sort-Object Time | Format-Table -AutoSize -Wrap
+    }
+
+    'Disable' {
+        if (Test-Path $WuPolicyPath) {
+            $acl = Get-Acl -Path $WuPolicyPath -Audit
+            $everyone = New-Object System.Security.Principal.SecurityIdentifier('S-1-1-0')
+            $acl.GetAuditRules($true, $false, [System.Security.Principal.SecurityIdentifier]) |
+                Where-Object { $_.IdentityReference -eq $everyone } |
+                ForEach-Object { [void]$acl.RemoveAuditRuleSpecific($_) }
+            Set-Acl -Path $WuPolicyPath -AclObject $acl
+        }
+
+        Write-Output 'Audit rule removed (no more events for this key).'
+
+        # Turn the subcategory off again. If the company audit policy is set by GPO,
+        # "gpupdate /force" re-applies the official setting afterwards.
+        & auditpol.exe /set /subcategory:$RegistryAuditSubcategory /success:disable | Out-Null
+        Write-Output 'Registry auditing disabled. Run "gpupdate /force" if your audit policy comes from GPO.'
+    }
+}
