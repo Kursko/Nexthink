@@ -1,0 +1,8 @@
+remote_action.executions during past 7d
+| where remote_action.name == "TEST_SCCM_Repair"
+| list remote_action.name, request_time, device.name, status, status_details,
+       outputs.WmiStatus, outputs.CcmStatus, outputs.CcmIssues, outputs.CcmVersion, outputs.CcmSiteCode,
+       outputs.CcmLastPolicyRequest, outputs.CcmPolicyAgeDays, outputs.CcmHwInvAgeDays, outputs.CcmEvalResult,
+       outputs.CcmAppErrorCount, outputs.CcmAppErrors, outputs.CcmCacheConfiguredMB, outputs.CcmCacheUsedMB,
+       outputs.ScanSourceStatus, outputs.ScanSourceDetail, outputs.RepairAction
+| sort request_time desc
